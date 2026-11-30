@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>台股每日行情</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #fff; --text: #1d2330; --muted: #6b7385; --line: #e4e7ec;
+    --up: #d62f2f; --down: #12915a; --flat: #6b7385; --accent: #2457d6;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12151b; --panel:#1b2029; --text:#e6e9ef; --muted:#9099ab; --line:#2a303c;
+            --up:#ff5b5b; --down:#2fcf86; --accent:#6d93ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+         background:var(--bg); color:var(--text); font-size:14px; }
+  header { background:var(--panel); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  .wrap { max-width:1280px; margin:0 auto; padding:0 20px; }
+  .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:12px 0; }
+  h1 { font-size:18px; margin:0 12px 0 0; white-space:nowrap; }
+  select, input, button { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line);
+         border-radius:8px; padding:7px 10px; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg button { border:0; border-radius:0; } .seg button.on { background:var(--accent); color:#fff; }
+  .spacer { flex:1; }
+  .status { color:var(--muted); font-size:12px; }
+
+  main { padding:20px 0 40px; display:grid; gap:16px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:14px 16px; }
+  .card .k { color:var(--muted); font-size:12px; } .card .v { font-size:22px; font-weight:600; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .breadth { height:6px; border-radius:3px; display:flex; overflow:hidden; margin-top:10px; background:var(--line); }
+  .breadth span { display:block; height:100%; }
+
+  .tops { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:12px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); }
+  .panel h2 { font-size:14px; margin:0; padding:12px 16px; border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px; }
+  .mini { width:100%; border-collapse:collapse; }
+  .mini td { padding:6px 16px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums; }
+  .mini tr:last-child td { border-bottom:0; } .mini tr { cursor:pointer; } .mini tr:hover { background:var(--bg); }
+
+  table.main { width:100%; border-collapse:collapse; }
+  table.main th, table.main td { padding:8px 12px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  table.main th { color:var(--muted); font-weight:500; font-size:12px; position:sticky; top:0; background:var(--panel); user-select:none; }
+  table.main th[data-sort] { cursor:pointer; } table.main th[data-sort]:hover { color:var(--text); }
+  table.main th.active { color:var(--accent); }
+  table.main td.l, table.main th.l { text-align:left; }
+  table.main tbody tr { cursor:pointer; } table.main tbody tr:hover { background:var(--bg); }
+  .tablebox { overflow:auto; max-height:640px; }
+  .up { color:var(--up); } .down { color:var(--down); } .flat { color:var(--flat); }
+  .tag { font-size:11px; padding:1px 6px; border-radius:4px; border:1px solid var(--line); color:var(--muted); }
+  .pager { display:flex; gap:8px; align-items:center; justify-content:flex-end; padding:10px 16px; }
+  .empty { padding:40px; text-align:center; color:var(--muted); }
+
+  .logs { font-size:12px; } .logs td { padding:6px 16px; border-bottom:1px solid var(--line); }
+  .ok { color:var(--down); } .err { color:var(--up); } .nd { color:var(--muted); }
+
+  dialog { border:1px solid var(--line); border-radius:14px; background:var(--panel); color:var(--text); padding:0; width:min(900px,94vw); }
+  dialog::backdrop { background:rgba(0,0,0,.45); }
+  .dlg-h { display:flex; align-items:baseline; gap:12px; padding:16px 20px; border-bottom:1px solid var(--line); }
+  .dlg-h .price { font-size:24px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .dlg-b { padding:16px 20px; }
+  .kv { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px 16px; margin-bottom:14px; }
+  .kv div span { display:block; color:var(--muted); font-size:12px; }
+  details summary { cursor:pointer; padding:12px 16px; font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <h1>📈 台股每日行情</h1>
+    <select id="date" title="交易日"></select>
+    <div class="seg" id="market">
+      <button data-m="ALL" class="on">全部</button>
+      <button data-m="TWSE">上市</button>
+      <button data-m="TPEx">上櫃</button>
+    </div>
+    <input id="search" type="search" placeholder="代號或名稱，例：2330、台積" style="min-width:220px">
+    <div class="spacer"></div>
+    <span class="status" id="status"></span>
+  </div>
+</header>
+
+<div class="wrap">
+<main>
+  <section class="cards" id="cards"></section>
+
+  <section class="tops">
+    <div class="panel"><h2><span class="up">▲</span> 漲幅排行</h2><table class="mini" id="gainers"></table></div>
+    <div class="panel"><h2><span class="down">▼</span> 跌幅排行</h2><table class="mini" id="losers"></table></div>
+    <div class="panel"><h2>💰 成交金額排行</h2><table class="mini" id="active"></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>個股行情 <span class="status" id="total"></span></h2>
+    <div class="tablebox">
+      <table class="main">
+        <thead><tr>
+          <th class="l" data-sort="code">代號</th><th class="l">名稱</th><th class="l">市場</th>
+          <th>開盤</th><th>最高</th><th>最低</th>
+          <th data-sort="close">收盤</th><th data-sort="change">漲跌</th><th data-sort="change_pct">漲跌幅</th>
+          <th data-sort="volume">成交量(張)</th><th data-sort="turnover">成交金額</th><th data-sort="transactions">筆數</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <div class="pager">
+      <button id="prev">上一頁</button><span id="pageinfo" class="status"></span><button id="next">下一頁</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <details id="admin">
+      <summary>⚙️ 抓取管理與紀錄</summary>
+      <div style="padding:0 16px 12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">
+        <input type="date" id="crawlDate">
+        <button class="primary" id="btnCrawl">抓取此日</button>
+        <span class="status">｜回補</span>
+        <input type="date" id="bfStart"> ~ <input type="date" id="bfEnd">
+        <button id="btnBackfill">開始回補</button>
+        <span class="status" id="jobs"></span>
+      </div>
+      <table class="mini logs" id="logs"></table>
+    </details>
+  </section>
+</main>
+</div>
+
+<dialog id="dlg">
+  <div class="dlg-h">
+    <strong id="d-title" style="font-size:18px"></strong>
+    <span class="price" id="d-price"></span><span id="d-chg"></span>
+    <div class="spacer"></div>
+    <select id="d-days"><option value="60">60 日</option><option value="120" selected>120 日</option><option value="250">250 日</option></select>
+    <button onclick="dlg.close()">關閉</button>
+  </div>
+  <div class="dlg-b">
+    <div class="kv" id="d-kv"></div>
+    <canvas id="chart" height="320"></canvas>
+  </div>
+</dialog>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { date:null, market:'ALL', q:'', sort:'turnover', order:'desc', page:1, size:50 };
+let chart, currentCode;
+
+const fmt = (v, d=2) => v == null ? '–' : Number(v).toLocaleString('zh-TW', {minimumFractionDigits:d, maximumFractionDigits:d});
+const fmtInt = v => v == null ? '–' : Number(v).toLocaleString('zh-TW');
+const lots = v => v == null ? '–' : Math.round(v / 1000).toLocaleString('zh-TW');
+const money = v => {
+  if (v == null) return '–';
+  if (v >= 1e8) return (v / 1e8).toFixed(2) + ' 億';
+  if (v >= 1e4) return (v / 1e4).toFixed(0) + ' 萬';
+  return fmtInt(v);
+};
+const cls = v => v == null ? '' : v > 0 ? 'up' : v < 0 ? 'down' : 'flat';
+const sign = v => v == null ? '–' : (v > 0 ? '+' : '') + fmt(v);
+const pct = v => v == null ? '–' : (v > 0 ? '+' : '') + fmt(v) + '%';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+async function api(url, opt) {
+  const r = await fetch(url, opt);
+  const js = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(js.detail || r.statusText);
+  return js;
+}
+function qs(o) { return new URLSearchParams(Object.entries(o).filter(([,v]) => v != null && v !== '')).toString(); }
+
+async function loadDates() {
+  const dates = await api('/api/dates');
+  const sel = $('#date');
+  sel.innerHTML = dates.map(d => `<option value="${d.date}">${d.date}（${d.count} 檔）</option>`).join('');
+  if (!dates.length) { sel.innerHTML = '<option>尚無資料</option>'; return false; }
+  if (!state.date || !dates.some(d => d.date === state.date)) state.date = dates[0].date;
+  sel.value = state.date;
+  return true;
+}
+
+async function loadSummary() {
+  const s = await api('/api/summary?' + qs({date:state.date, market:state.market}));
+  const t = s.up + s.down + s.flat || 1;
+  $('#cards').innerHTML = `
+    <div class="card"><div class="k">交易日</div><div class="v">${s.date}</div></div>
+    <div class="card"><div class="k">檔數</div><div class="v">${fmtInt(s.total)}</div></div>
+    <div class="card"><div class="k">上漲 / 下跌 / 平盤</div>
+      <div class="v"><span class="up">${s.up}</span> / <span class="down">${s.down}</span> / <span class="flat">${s.flat}</span></div>
+      <div class="breadth"><span style="width:${s.up/t*100}%;background:var(--up)"></span><span style="width:${s.flat/t*100}%;background:var(--flat)"></span><span style="width:${s.down/t*100}%;background:var(--down)"></span></div></div>
+    <div class="card"><div class="k">總成交金額</div><div class="v">${money(s.turnover)}</div></div>
+    <div class="card"><div class="k">總成交量</div><div class="v">${lots(s.volume)} 張</div></div>`;
+  const mini = (list, f) => list.map(x => `<tr data-code="${esc(x.code)}"><td>${esc(x.code)} ${esc(x.name)}</td><td style="text-align:right">${fmt(x.close)}</td><td style="text-align:right" class="${f==='money'?'':cls(x.change)}">${f==='money'?money(x.turnover):pct(x.change_pct)}</td></tr>`).join('')
+    || '<tr><td class="empty">無資料</td></tr>';
+  $('#gainers').innerHTML = mini(s.gainers);
+  $('#losers').innerHTML = mini(s.losers);
+  $('#active').innerHTML = mini(s.most_active, 'money');
+}
+
+async function loadQuotes() {
+  const r = await api('/api/quotes?' + qs({date:state.date, market:state.market, q:state.q, sort:state.sort, order:state.order, page:state.page, size:state.size}));
+  $('#rows').innerHTML = r.items.map(x => `
+    <tr data-code="${esc(x.code)}">
+      <td class="l"><b>${esc(x.code)}</b></td><td class="l">${esc(x.name)}</td>
+      <td class="l"><span class="tag">${x.market === 'TWSE' ? '上市' : '上櫃'}</span></td>
+      <td>${fmt(x.open)}</td><td>${fmt(x.high)}</td><td>${fmt(x.low)}</td>
+      <td class="${cls(x.change)}"><b>${fmt(x.close)}</b></td>
+      <td class="${cls(x.change)}">${sign(x.change)}</td><td class="${cls(x.change)}">${pct(x.change_pct)}</td>
+      <td>${lots(x.volume)}</td><td>${money(x.turnover)}</td><td>${fmtInt(x.transactions)}</td>
+    </tr>`).join('') || '<tr><td colspan="12" class="empty">查無符合條件的股票</td></tr>';
+  const pages = Math.max(1, Math.ceil(r.total / r.size));
+  $('#total').textContent = `共 ${fmtInt(r.total)} 檔`;
+  $('#pageinfo').textContent = `第 ${r.page} / ${pages} 頁`;
+  $('#prev').disabled = r.page <= 1; $('#next').disabled = r.page >= pages;
+  document.querySelectorAll('th[data-sort]').forEach(th => {
+    const on = th.dataset.sort === state.sort;
+    th.classList.toggle('active', on);
+    th.textContent = th.textContent.replace(/ [▲▼]$/, '') + (on ? (state.order === 'desc' ? ' ▼' : ' ▲') : '');
+  });
+}
+
+async function loadStatus() {
+  try {
+    const s = await api('/api/status');
+    const next = s.jobs.map(j => j.next_run).filter(Boolean).sort()[0];
+    $('#status').textContent = (s.crawling ? '⏳ 抓取中… ' : '') +
+      (s.scheduler_running ? `下次排程：${next ? new Date(next).toLocaleString('zh-TW', {hour12:false}) : '–'}` : '排程未啟用');
+    $('#jobs').textContent = s.jobs.map(j => j.id).join('、');
+    return s;
+  } catch { $('#status').textContent = '無法連線'; }
+}
+
+async function loadLogs() {
+  const logs = await api('/api/logs?limit=20');
+  const st = {success:['ok','成功'], no_data:['nd','無資料'], error:['err','錯誤']};
+  $('#logs').innerHTML = logs.map(l => `<tr>
+      <td>${new Date(l.started_at).toLocaleString('zh-TW', {hour12:false})}</td><td>${l.trade_date}</td><td>${l.market}</td>
+      <td class="${st[l.status]?.[0]}">${st[l.status]?.[1] ?? l.status}</td><td>${fmtInt(l.rows)} 筆</td><td>${esc(l.trigger)}</td>
+      <td class="status">${esc(l.message ?? '')}</td></tr>`).join('') || '<tr><td class="empty">尚無紀錄</td></tr>';
+}
+
+async function refreshAll() {
+  try {
+    if (await loadDates()) await Promise.all([loadSummary(), loadQuotes()]);
+    else { $('#cards').innerHTML = '<div class="card empty" style="grid-column:1/-1">資料庫尚無資料，請展開下方「抓取管理」抓取或回補資料。</div>'; $('#admin').open = true; }
+  } catch (e) { console.error(e); }
+  loadStatus(); loadLogs();
+}
+
+async function openStock(code) {
+  currentCode = code;
+  const days = $('#d-days').value;
+  const s = await api(`/api/stocks/${encodeURIComponent(code)}?days=${days}`);
+  const L = s.latest;
+  $('#d-title').textContent = `${s.code} ${s.name}`;
+  $('#d-price').textContent = fmt(L.close); $('#d-price').className = 'price ' + cls(L.change);
+  $('#d-chg').innerHTML = `<span class="${cls(L.change)}">${sign(L.change)}（${pct(L.change_pct)}）</span> <span class="tag">${s.market === 'TWSE' ? '上市' : '上櫃'}</span> <span class="status">${L.trade_date}</span>`;
+  $('#d-kv').innerHTML = [['開盤',fmt(L.open)],['最高',fmt(L.high)],['最低',fmt(L.low)],['成交量',lots(L.volume)+' 張'],['成交金額',money(L.turnover)],['筆數',fmtInt(L.transactions)]]
+    .map(([k,v]) => `<div><span>${k}</span>${v}</div>`).join('');
+
+  const css = getComputedStyle(document.documentElement);
+  const c = n => css.getPropertyValue(n).trim();
+  const h = s.history;
+  chart?.destroy();
+  chart = new Chart($('#chart'), {
+    data: {
+      labels: h.map(x => x.trade_date.slice(5)),
+      datasets: [
+        { type:'line', label:'收盤價', data:h.map(x => x.close), borderColor:c('--accent'), borderWidth:2, pointRadius:0, tension:.15, yAxisID:'y' },
+        { type:'bar', label:'成交量(張)', data:h.map(x => x.volume == null ? null : Math.round(x.volume/1000)),
+          backgroundColor:h.map(x => (x.change ?? 0) >= 0 ? c('--up') + '66' : c('--down') + '66'), yAxisID:'v' },
+      ],
+    },
+    options: {
+      responsive:true, interaction:{mode:'index', intersect:false},
+      plugins:{ legend:{labels:{color:c('--muted')}} },
+      scales:{
+        x:{ ticks:{color:c('--muted'), maxTicksLimit:10}, grid:{display:false} },
+        y:{ position:'right', ticks:{color:c('--muted')}, grid:{color:c('--line')} },
+        v:{ position:'left', ticks:{color:c('--muted')}, grid:{display:false}, beginAtZero:true, max: Math.max(...h.map(x => (x.volume||0)/1000)) * 3 || undefined },
+      },
+    },
+  });
+  if (!dlg.open) dlg.showModal();
+}
+
+// ---- 事件 ----
+const dlg = $('#dlg');
+$('#date').onchange = e => { state.date = e.target.value; state.page = 1; refreshAll(); };
+$('#market').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  document.querySelectorAll('#market button').forEach(x => x.classList.toggle('on', x === b));
+  state.market = b.dataset.m; state.page = 1; loadSummary(); loadQuotes();
+};
+let timer;
+$('#search').oninput = e => { clearTimeout(timer); timer = setTimeout(() => { state.q = e.target.value.trim(); state.page = 1; loadQuotes(); }, 300); };
+document.querySelectorAll('th[data-sort]').forEach(th => th.onclick = () => {
+  const k = th.dataset.sort;
+  if (state.sort === k) state.order = state.order === 'desc' ? 'asc' : 'desc';
+  else { state.sort = k; state.order = k === 'code' ? 'asc' : 'desc'; }
+  state.page = 1; loadQuotes();
+});
+$('#prev').onclick = () => { state.page--; loadQuotes(); };
+$('#next').onclick = () => { state.page++; loadQuotes(); };
+document.addEventListener('click', e => {
+  const tr = e.target.closest('tr[data-code]');
+  if (tr && !dlg.contains(tr)) openStock(tr.dataset.code).catch(err => alert(err.message));
+});
+$('#d-days').onchange = () => currentCode && openStock(currentCode);
+
+async function waitCrawl() {
+  for (;;) {
+    await new Promise(r => setTimeout(r, 3000));
+    const s = await loadStatus(); loadLogs();
+    if (!s?.crawling) break;
+  }
+  refreshAll();
+}
+$('#btnCrawl').onclick = async () => {
+  try { const r = await api('/api/crawl?' + qs({date:$('#crawlDate').value}), {method:'POST'}); alert(r.message); waitCrawl(); }
+  catch (e) { alert(e.message); }
+};
+$('#btnBackfill').onclick = async () => {
+  try { const r = await api('/api/backfill?' + qs({start:$('#bfStart').value, end:$('#bfEnd').value}), {method:'POST'}); alert(r.message); waitCrawl(); }
+  catch (e) { alert(e.message); }
+};
+
+const today = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10);
+$('#crawlDate').value = today; $('#bfEnd').value = today;
+$('#bfStart').value = new Date(Date.now() + 8 * 3600e3 - 14 * 86400e3).toISOString().slice(0, 10);
+refreshAll();
+setInterval(loadStatus, 60000);
+</script>
+</body>
+</html>
