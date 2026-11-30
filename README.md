@@ -44,7 +44,7 @@ copy .env.example .env
 
 | 變數 | 說明 |
 |---|---|
-| `DATABASE_URL` | 例：`postgresql+psycopg://postgres:密碼@localhost:5432/twstock`（必填） |
+| `DATABASE_URL` | （必填） |
 | `ENABLE_SCHEDULER` | `1` 啟用每日排程，`0` 關閉 |
 
 **3. 啟動**
