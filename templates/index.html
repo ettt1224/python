@@ -124,6 +124,7 @@
         <button class="primary" id="btnCrawl">抓取此日</button>
         <span class="status">｜回補</span>
         <input type="date" id="bfStart"> ~ <input type="date" id="bfEnd">
+        <label class="status" title="不勾選時，已成功抓取的日期會略過"><input type="checkbox" id="bfForce"> 強制重抓</label>
         <button id="btnBackfill">開始回補</button>
         <span class="status" id="jobs"></span>
       </div>
@@ -237,7 +238,7 @@ async function loadStatus() {
 
 async function loadLogs() {
   const logs = await api('/api/logs?limit=20');
-  const st = {success:['ok','成功'], no_data:['nd','無資料'], error:['err','錯誤']};
+  const st = {success:['ok','成功'], no_data:['nd','無資料'], error:['err','錯誤'], skipped:['err','略過'], aborted:['err','中止']};
   $('#logs').innerHTML = logs.map(l => `<tr>
       <td>${new Date(l.started_at).toLocaleString('zh-TW', {hour12:false})}</td><td>${l.trade_date}</td><td>${l.market}</td>
       <td class="${st[l.status]?.[0]}">${st[l.status]?.[1] ?? l.status}</td><td>${fmtInt(l.rows)} 筆</td><td>${esc(l.trigger)}</td>
@@ -326,7 +327,7 @@ $('#btnCrawl').onclick = async () => {
   catch (e) { alert(e.message); }
 };
 $('#btnBackfill').onclick = async () => {
-  try { const r = await api('/api/backfill?' + qs({start:$('#bfStart').value, end:$('#bfEnd').value}), {method:'POST'}); alert(r.message); waitCrawl(); }
+  try { const r = await api('/api/backfill?' + qs({start:$('#bfStart').value, end:$('#bfEnd').value, force:$('#bfForce').checked || null}), {method:'POST'}); alert(r.message); waitCrawl(); }
   catch (e) { alert(e.message); }
 };
 

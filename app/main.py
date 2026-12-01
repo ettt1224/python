@@ -265,14 +265,18 @@ def trigger_crawl(trade_date: date | None = Query(None, alias="date")):
 
 
 @app.post("/api/backfill", status_code=202)
-def trigger_backfill(start: date, end: date):
-    """回補區間資料（最多 92 天，週末自動略過）"""
+def trigger_backfill(start: date, end: date, force: bool = False):
+    """回補區間資料（最多 92 天，略過週末與休市日）。
+
+    預設略過已成功抓取的日期；force=true 時全部重抓。
+    """
     if start > end:
         raise HTTPException(400, "start 不可晚於 end")
     if (end - start) > timedelta(days=92):
         raise HTTPException(400, "回補區間最多 92 天")
-    _run_in_background(scraper.run_range, start, end, "backfill")
-    return {"message": f"已開始回補 {start} ~ {end}"}
+    _run_in_background(scraper.run_range, start, end, "backfill", force)
+    note = "全部重抓" if force else "已成功的日期會略過"
+    return {"message": f"已開始回補 {start} ~ {end}（{note}）"}
 
 
 @app.get("/api/status")

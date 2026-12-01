@@ -5,14 +5,16 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
 from requests.adapters import HTTPAdapter
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from urllib3.util.retry import Retry
@@ -26,6 +28,7 @@ TZ = ZoneInfo("Asia/Taipei")
 
 TWSE_URL = "https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX"
 TPEX_URL = "https://www.tpex.org.tw/www/zh-tw/afterTrading/otc"
+HOLIDAY_URL = "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule"
 
 HEADERS = {
     "User-Agent": (
@@ -35,8 +38,12 @@ HEADERS = {
     "Accept": "application/json, text/plain, */*",
 }
 
-# 證交所有頻率限制，連續請求之間保持間隔
+# 頻率限制
 REQUEST_INTERVAL = 3.0
+# 抓去失敗次數
+MAX_CONSECUTIVE_ERRORS = 3
+# 等待秒數
+LOCK_WAIT_SECONDS = 30 * 60
 
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -60,13 +67,38 @@ def _build_session() -> requests.Session:
     return s
 
 
-_http = _build_session()
+class _HostClient:
+    """單一主機專用的 Session，並保證對該主機的請求一次一個、間隔 REQUEST_INTERVAL"""
+
+    def __init__(self) -> None:
+        self.session = _build_session()
+        self.lock = threading.Lock()
+        self.last = float("-inf")
+
+    def get_json(self, url: str, params: dict[str, str]) -> dict[str, Any]:
+        with self.lock:
+            wait = self.last + REQUEST_INTERVAL - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                resp = self.session.get(url, params=params, timeout=30)
+            finally:
+                self.last = time.monotonic()
+        resp.raise_for_status()
+        return resp.json()
+
+
+_clients: dict[str, _HostClient] = {}
+_clients_lock = threading.Lock()
 
 
 def _get_json(url: str, params: dict[str, str]) -> dict[str, Any]:
-    resp = _http.get(url, params=params, timeout=30)
-    resp.raise_for_status()
-    return resp.json()
+    host = urlsplit(url).netloc
+    with _clients_lock:
+        client = _clients.get(host)
+        if client is None:
+            client = _clients[host] = _HostClient()
+    return client.get_json(url, params)
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +256,43 @@ FETCHERS: dict[str, Callable[[date], list[dict[str, Any]]]] = {
 
 
 # ---------------------------------------------------------------------------
+# 休市日（證交所公告，上櫃市場與上市同步休市）
+# ---------------------------------------------------------------------------
+_holiday_cache: dict[int, frozenset[date]] = {}
+_holiday_lock = threading.Lock()
+
+
+def holidays(year: int) -> frozenset[date]:
+    """取得該年度休市日。取得失敗時回傳空集合（退回只略過週末），且不快取，下次重試。"""
+    with _holiday_lock:
+        if year in _holiday_cache:
+            return _holiday_cache[year]
+        try:
+            js = _get_json(HOLIDAY_URL, {"date": f"{year}0101", "response": "json"})
+            if str(js.get("stat", "")).lower() != "ok":
+                raise ValueError(f"stat={js.get('stat')}")
+            f = js.get("fields") or []
+            i_date, i_name = _col(f, "日期"), _col(f, "名稱")
+            days = frozenset(
+                d
+                for r in js.get("data") or []
+                # 「國曆新年開始交易日」「農曆春節前最後交易日」等也列在表上，但當天照常交易
+                if not _clean(r[i_name]).endswith("交易日")
+                and (d := date.fromisoformat(_clean(r[i_date]))).year == year
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("取得 %d 年休市日失敗，改為只略過週末", year, exc_info=True)
+            return frozenset()
+        if days:  # 尚未公告的年度回傳空表，不快取
+            _holiday_cache[year] = days
+        return days
+
+
+def is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in holidays(d.year)
+
+
+# ---------------------------------------------------------------------------
 # PostgreSQL Upsert
 # ---------------------------------------------------------------------------
 _UPDATE_COLS = (
@@ -253,6 +322,28 @@ def upsert_quotes(db: Session, rows: list[dict[str, Any]], chunk_size: int = 100
 # ---------------------------------------------------------------------------
 # 抓取流程
 # ---------------------------------------------------------------------------
+def _write_log(
+    d: date, market: str, status: str, message: str | None, trigger: str,
+    started: datetime | None = None, rows: int = 0,
+) -> None:
+    try:
+        with session_scope() as db:
+            db.add(
+                CrawlLog(
+                    trade_date=d, market=market, status=status, rows=rows,
+                    message=message, trigger=trigger,
+                    started_at=started or datetime.now(TZ), finished_at=datetime.now(TZ),
+                )
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception("寫入 CrawlLog 失敗")
+
+
+def _log_result(d: date, market: str, status: str, message: str | None, trigger: str) -> dict[str, Any]:
+    _write_log(d, market, status, message, trigger)
+    return {"date": d.isoformat(), "market": market, "status": status, "rows": 0, "message": message}
+
+
 def crawl_market(d: date, market: str, trigger: str = "schedule") -> dict[str, Any]:
     started = datetime.now(TZ)
     status, count, message = "error", 0, None
@@ -268,50 +359,90 @@ def crawl_market(d: date, market: str, trigger: str = "schedule") -> dict[str, A
         logger.exception("抓取 %s %s 失敗", market, d)
         message = f"{type(exc).__name__}: {exc}"[:1000]
 
-    try:
-        with session_scope() as db:
-            db.add(
-                CrawlLog(
-                    trade_date=d, market=market, status=status, rows=count,
-                    message=message, trigger=trigger,
-                    started_at=started, finished_at=datetime.now(TZ),
-                )
-            )
-    except Exception:  # noqa: BLE001
-        logger.exception("寫入 CrawlLog 失敗")
-
+    _write_log(d, market, status, message, trigger, started=started, rows=count)
     logger.info("[%s] %s %s -> %s (%d 筆)", trigger, d, market, status, count)
     return {"date": d.isoformat(), "market": market, "status": status, "rows": count, "message": message}
 
 
-def crawl_date(d: date, trigger: str = "schedule") -> list[dict[str, Any]]:
-    results = []
-    for idx, market in enumerate(FETCHERS):
-        if idx:
-            time.sleep(REQUEST_INTERVAL)
-        results.append(crawl_market(d, market, trigger))
+def _succeeded_dates(market: str, days: list[date]) -> set[date]:
+    """crawl_logs 中已成功抓取過的日期"""
+    if not days:
+        return set()
+    with session_scope() as db:
+        return set(
+            db.scalars(
+                select(CrawlLog.trade_date)
+                .where(CrawlLog.market == market, CrawlLog.status == "success", CrawlLog.trade_date.in_(days))
+                .distinct()
+            )
+        )
+
+
+def _crawl_market_days(market: str, days: list[date], trigger: str, force: bool) -> list[dict[str, Any]]:
+    """依序抓取單一市場的多個日期；連續失敗 MAX_CONSECUTIVE_ERRORS 次即中止"""
+    if force:
+        pending = days
+    else:
+        done = _succeeded_dates(market, days)
+        pending = [d for d in days if d not in done]
+        if done:
+            logger.info("[%s] %s 已成功 %d 天，略過", trigger, market, len(done))
+
+    results: list[dict[str, Any]] = []
+    errors = 0
+    for i, d in enumerate(pending):
+        r = crawl_market(d, market, trigger)
+        results.append(r)
+        errors = errors + 1 if r["status"] == "error" else 0
+        if errors >= MAX_CONSECUTIVE_ERRORS:
+            rest = len(pending) - i - 1
+            msg = f"連續 {errors} 次失敗，中止抓取（可能被來源限流），剩餘 {rest} 天未抓"
+            logger.error("[%s] %s %s", trigger, market, msg)
+            results.append(_log_result(d, market, "aborted", msg, trigger))
+            break
     return results
+
+
+def run_range(start: date, end: date, trigger: str = "manual", force: bool = False) -> list[dict[str, Any]]:
+    """回補區間資料。呼叫前需自行取得 crawl_lock。
+
+    - 略過週末與證交所公告的休市日
+    - force=False 時略過 crawl_logs 已成功的（日期, 市場）
+    - 上市、上櫃為不同主機，各用一個 thread 同時抓取，各自遵守請求間隔
+    """
+    days: list[date] = []
+    d = start
+    while d <= end:
+        if is_trading_day(d):
+            days.append(d)
+        d += timedelta(days=1)
+    if not days:
+        return []
+
+    with ThreadPoolExecutor(max_workers=len(FETCHERS), thread_name_prefix="crawl") as ex:
+        futures = [ex.submit(_crawl_market_days, m, days, trigger, force) for m in FETCHERS]
+        return [r for f in futures for r in f.result()]
+
+
+def crawl_date(d: date, trigger: str = "schedule", force: bool = True) -> list[dict[str, Any]]:
+    """抓取單日。休市日不發送請求，直接記錄 no_data。呼叫前需自行取得 crawl_lock。"""
+    if not is_trading_day(d):
+        return [_log_result(d, m, "no_data", "休市日（週末或證交所公告休市），未發送請求", trigger) for m in FETCHERS]
+    return run_range(d, d, trigger, force)
 
 
 def run_daily(trigger: str = "schedule") -> list[dict[str, Any]] | None:
-    """排程進入點：抓今天（台北時間）；若已有其他工作在跑就略過"""
-    if not crawl_lock.acquire(blocking=False):
-        logger.warning("已有抓取工作執行中，略過本次")
-        return None
+    """排程進入點：抓今天（台北時間），已成功的市場會略過。
+
+    若有其他抓取工作（如回補）執行中，最多等待 LOCK_WAIT_SECONDS；
+    仍等不到就記錄 skipped，避免當天資料默默漏掉。
+    """
+    today = datetime.now(TZ).date()
+    if not crawl_lock.acquire(timeout=LOCK_WAIT_SECONDS):
+        msg = f"等待 {LOCK_WAIT_SECONDS // 60} 分鐘仍有其他抓取工作執行中，略過本次排程"
+        logger.warning(msg)
+        return [_log_result(today, m, "skipped", msg, trigger) for m in FETCHERS]
     try:
-        return crawl_date(datetime.now(TZ).date(), trigger)
+        return crawl_date(today, trigger, force=False)
     finally:
         crawl_lock.release()
-
-
-def run_range(start: date, end: date, trigger: str = "manual") -> list[dict[str, Any]]:
-    """回補區間資料（自動略過週末）。呼叫前需自行取得 crawl_lock。"""
-    results: list[dict[str, Any]] = []
-    d = start
-    while d <= end:
-        if d.weekday() < 5:
-            if results:
-                time.sleep(REQUEST_INTERVAL)
-            results.extend(crawl_date(d, trigger))
-        d += timedelta(days=1)
-    return results
